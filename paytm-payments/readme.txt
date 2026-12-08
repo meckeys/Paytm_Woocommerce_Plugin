@@ -4,7 +4,7 @@ Tags: Paytm, Paytm Payments, PayWithPaytm, Paytm WooCommerce, Paytm Payment Gate
 Requires PHP: 8.0
 Requires at least: 4.0.1
 Tested up to: 7.1
-Stable tag: 2.9.1
+Stable tag: 2.9.1.1
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -98,6 +98,12 @@ In case of any issues with integration, please [get in touch](https://www.paytmp
 * Your Paytm Payment Gateway plugin is now setup. You can now accept payments through Paytmm.
 
 == Changelog ==
+
+= 2.9.1.1 =
+
+* Added server-side payment reconciliation with delayed retries for payments confirmed after the initial callback.
+* Prevented automatic cancellation while a Paytm payment is still being verified.
+* Updated Fetch Status to reconcile and capture successful payments.
 
 = 2.9.1 =
 
