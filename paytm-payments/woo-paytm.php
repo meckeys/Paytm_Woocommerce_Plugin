@@ -30,6 +30,7 @@ use Automattic\WooCommerce\Internal\DataStores\Orders\CustomOrdersTableControlle
 
 require_once __DIR__.'/includes/PaytmHelper.php';
 require_once __DIR__.'/includes/PaytmChecksum.php';
+require_once __DIR__.'/includes/PaytmReconciliation.php';
 
 
 add_action( 'before_woocommerce_init', function() {
@@ -351,48 +352,23 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
     {
 
         if (!wp_verify_nonce($_POST['paytm_woo_nonce'], 'paytm_woo_nonce')) die('You are not authorised!');
-
-        $settings = get_option("woocommerce_paytm_settings");
-        $json = array("success" => false, "response" => '', 'message' => __(PaytmConstants::RESPONSE_ERROR));
-
-        if (!empty($_POST['paytm_order_id']) && PaytmConstants::SAVE_PAYTM_RESPONSE) {
-            
-            $reqParams['body'] = array(
-            'mid'     => $settings['merchant_id'],
-            'orderId' => sanitize_text_field($_POST['paytm_order_id']),
-            );
-            $reqParams['head'] = array(
-                'signature' => PaytmChecksum::generateSignature(json_encode($reqParams['body'], JSON_UNESCAPED_SLASHES), $merchant_key)
-            );
-
-            $retry = 1;
-            do {
-                $resParams = PaytmHelper::executecUrlTxnStatus(PaytmHelper::getTransactionStatusURL($settings['environment']), $reqParams);
-                $retry++;
-            } while(!$resParams['STATUS'] && $retry < PaytmConstants::MAX_RETRY_COUNT);
-
-            if (!empty($resParams['STATUS'])) {
-                $response = saveTxnResponse(
-                    PaytmHelper::getOrderId(sanitize_text_field(wp_unslash($_POST['paytm_order_id']))),
-                    absint($_POST['order_data_id']),
-                    $resParams
-                );
-                if ($response) {
-                    $message = __(PaytmConstants::RESPONSE_SUCCESS);
-                    $safe_response = array();
-                    foreach ($resParams as $key => $value) {
-                        if ('request' === $key) {
-                            continue;
-                        }
-                        $safe_key = sanitize_text_field((string) $key);
-                        $safe_response[ $safe_key ] = is_scalar($value)
-                            ? sanitize_text_field((string) $value)
-                            : sanitize_text_field(wp_json_encode($value));
-                    }
-                    $json = array("success" => true, "response" => $safe_response, 'message' => $message);
-                }
-            }
+        if (!current_user_can('manage_woocommerce')) {
+            wp_die('You are not authorised!', '', array('response' => 403));
         }
+
+        $attempt  = sanitize_text_field(wp_unslash($_POST['paytm_order_id'] ?? ''));
+        $order_id = absint(PaytmHelper::getOrderId($attempt));
+        $order    = wc_get_order($order_id);
+        if ($order && $order->get_payment_method() === PaytmConstants::ID && in_array($attempt, PaytmReconciliation::attempts($order), true)) {
+            PaytmReconciliation::registerAttempt($order, $attempt);
+            $result = PaytmReconciliation::reconcile($order_id, $attempt);
+        } else {
+            $result = new WP_Error('paytm_order', 'Unknown Paytm payment attempt.');
+        }
+
+        $json = is_wp_error($result)
+            ? array('success' => false, 'response' => '', 'message' => $result->get_error_message())
+            : array('success' => true, 'response' => $result, 'message' => __('Payment status verified. Reload the order to see its current status.'));
         echo wp_json_encode($json);
         die;
     }

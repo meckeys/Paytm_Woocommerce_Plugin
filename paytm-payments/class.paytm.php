@@ -422,6 +422,7 @@ class WC_Paytm extends WC_Payment_Gateway
         }
 
         $order_id = PaytmHelper::getPaytmOrderId($order_id);
+        PaytmReconciliation::registerAttempt($order, $order_id);
 
         $getOrderInfo = $this->getOrderInfo($order);
 
@@ -554,12 +555,9 @@ class WC_Paytm extends WC_Payment_Gateway
             exit('Paytm is not configured.');
         }
 
-        if (!empty($_POST['CHECKSUMHASH'])) {
-            $post_checksum = sanitize_text_field(wp_unslash($_POST['CHECKSUMHASH']));
-            unset($_POST['CHECKSUMHASH']);
-        } else {
-            $post_checksum = '';
-        }
+        $payload = wp_unslash($_POST);
+        $post_checksum = !empty($payload['CHECKSUMHASH']) ? sanitize_text_field($payload['CHECKSUMHASH']) : '';
+        unset($payload['CHECKSUMHASH']);
 
         if ($post_checksum === '') {
             status_header(400);
@@ -569,7 +567,7 @@ class WC_Paytm extends WC_Payment_Gateway
         $order = null;
         $isValidChecksum = false;
         try {
-            $isValidChecksum = PaytmChecksum::verifySignature($_POST, $merchant_key, $post_checksum);
+            $isValidChecksum = PaytmChecksum::verifySignature($payload, $merchant_key, $post_checksum);
         } catch (Exception $e) {
             $isValidChecksum = false;
         }
@@ -579,7 +577,7 @@ class WC_Paytm extends WC_Payment_Gateway
             exit('Checksum mismatch.');
         }
 
-        $paytm_order_id = !empty($_POST['ORDERID']) ? sanitize_text_field(wp_unslash($_POST['ORDERID'])) : '';
+        $paytm_order_id = !empty($payload['ORDERID']) ? sanitize_text_field($payload['ORDERID']) : '';
         $order_id       = $paytm_order_id ? absint(PaytmHelper::getOrderId($paytm_order_id)) : 0;
         $order          = $order_id ? wc_get_order($order_id) : false;
 
@@ -594,159 +592,37 @@ class WC_Paytm extends WC_Payment_Gateway
             exit('Invalid payment method.');
         }
 
-        // Already paid: ignore further success/failure (callback + webhook).
-        if ($order->has_status(array('processing', 'completed'))) {
-            $this->finish_paytm_response($order, $is_webhook, true);
-            return;
+        if (!empty($payload['MID']) && $payload['MID'] !== $merchant_id) {
+            status_header(400);
+            exit('Invalid Paytm merchant.');
         }
 
-        $saved = function_exists('getPaytmOrderData') ? getPaytmOrderData($order_id) : null;
-        if (!empty($saved['paytm_response'])) {
-            $saved_data = json_decode($saved['paytm_response'], true);
-            if (is_array($saved_data) && isset($saved_data['STATUS']) && 'TXN_SUCCESS' === $saved_data['STATUS']) {
-                $this->finish_paytm_response($order, $is_webhook, true);
-                return;
-            }
-        }
-
-        $order_data_id = false;
-        if (PaytmConstants::SAVE_PAYTM_RESPONSE && !empty($_POST['STATUS'])) {
-            $order_data_id = saveTxnResponse($order_id, false, wp_unslash($_POST));
-        }
-
-        $responseDescription = !empty($_POST['RESPMSG']) ? sanitize_text_field(wp_unslash($_POST['RESPMSG'])) : '';
-        $through             = ($is_webhook ? 'webhook_' : 'callback_') . time();
-
-        $existing_meta = $order->get_meta('paytmresponse_type');
-        if (empty($existing_meta) && in_array($_POST['STATUS'], array('TXN_SUCCESS', 'TXN_FAILURE'), true)) {
-            $order->update_meta_data('paytmresponse_type', $through);
-            $order->save();
-        }
+        PaytmReconciliation::registerAttempt($order, $paytm_order_id);
+        $result = PaytmReconciliation::reconcile($order_id, $paytm_order_id);
 
         if ($is_webhook) {
-            sleep(1);
+            status_header(is_wp_error($result) ? 503 : 200);
+            exit(is_wp_error($result) ? 'Payment verification requires retry' : 'Webhook Received');
         }
 
-        $reqParams['body'] = array(
-            'mid'     => $merchant_id,
-            'orderId' => $paytm_order_id,
-        );
-        $reqParams['head'] = array(
-            'signature' => PaytmChecksum::generateSignature(json_encode($reqParams['body'], JSON_UNESCAPED_SLASHES), $merchant_key)
-        );
-
-        $retry     = 1;
-        $resParams = array();
-        do {
-            $resParams = PaytmHelper::executecUrlTxnStatus(
-                PaytmHelper::getPaytmURL(PaytmConstants::ORDER_STATUS_URL, $this->getSetting('environment')),
-                $reqParams
-            );
-            /* print_r($resParams);
-            exit; */
-            $retry++;
-        } while (empty($resParams['STATUS']) && $retry <= PaytmConstants::MAX_RETRY_COUNT);
-
-        // Never fall back to client POST for payment outcome (CVE-2026-81740).
-        if (empty($resParams) || empty($resParams['STATUS'])) {
-            $this->msg['class']   = 'error';
-            $this->msg['message'] = __(PaytmConstants::ERROR_SERVER_COMMUNICATION, 'paytm-payments');
-            if ($order instanceof WC_Order && !$order->has_status(array('processing', 'completed'))) {
-                $order->add_order_note($this->msg['message']);
-            }
-            $this->finish_paytm_response($order, $is_webhook, false);
-            return;
+        $order = wc_get_order($order_id);
+        if (!$order) {
+            status_header(404);
+            exit('Invalid order.');
         }
 
-        if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
-            saveTxnResponse($order_id, $order_data_id, $resParams);
-        }
-
-        if ('TXN_SUCCESS' === $resParams['STATUS']) {
-            $order = wc_get_order($order_id);
-            if (!$order) {
-                $this->finish_paytm_response(null, $is_webhook, false);
-                return;
+        if ($order->is_paid() || $order->get_date_paid()) {
+            if ($woocommerce && isset($woocommerce->cart) && $woocommerce->cart) {
+                $woocommerce->cart->empty_cart();
             }
-
-            // MID must match configured MID when present.
-            if (!empty($resParams['MID']) && $resParams['MID'] !== $merchant_id) {
-                $this->setStatusMessage($order, 'Security Error. MID Mismatched!');
-                $this->finish_paytm_response($order, $is_webhook, false);
-                return;
-            }
-
-            // ORDERID must map to this WC order.
-            if (!empty($resParams['ORDERID']) && (string) PaytmHelper::getOrderId($resParams['ORDERID']) !== (string) $order->get_id()) {
-                $this->setStatusMessage($order, __(PaytmConstants::ERROR_INVALID_ORDER, 'paytm-payments'));
-                $this->finish_paytm_response($order, $is_webhook, false);
-                return;
-            }
-
-            $order_status = $order->get_status();
-            if ($order_status !== 'completed') {
-                $this->msg['message'] = __(PaytmConstants::SUCCESS_ORDER_MESSAGE, 'paytm-payments');
-                $this->msg['class']   = 'success';
-
-                $paytmresponse_type = $order->get_meta('paytmresponse_type');
-                if ($order_status !== 'processing' && $paytmresponse_type == $through) {
-                    $txn_id = !empty($resParams['TXNID']) ? sanitize_text_field($resParams['TXNID']) : '';
-                    $order->payment_complete($txn_id);
-                    $order->reduce_order_stock();
-
-                    $message  = '<br/>' . sprintf(__(PaytmConstants::TRANSACTION_ID, 'paytm-payments'), $txn_id);
-                    $message .= '<br/>' . sprintf(__(PaytmConstants::PAYTM_ORDER_ID, 'paytm-payments'), sanitize_text_field($resParams['ORDERID']));
-                    $message .= '<br/><span class="msg-by-paytm">By: Paytm ' . esc_html($through) . '</span>';
-                    $order->add_order_note($this->msg['message'] . $message);
-
-                    if ($woocommerce && isset($woocommerce->cart) && $woocommerce->cart) {
-                        $woocommerce->cart->empty_cart();
-                    }
-                }
-            }
-        } elseif ('PENDING' === $resParams['STATUS']) {
-            $message = __(PaytmConstants::PENDING_ORDER_MESSAGE, 'paytm-payments');
-            if (!empty($responseDescription)) {
-                $message .= sprintf(__(PaytmConstants::REASON, 'paytm-payments'), $responseDescription);
-            }
-            $message .= '<br/><span class="msg-by-paytm">By: Paytm ' . esc_html($through) . '</span>';
-            $this->setStatusMessage($order, $message, 'pending');
+            wp_safe_redirect($order->get_checkout_order_received_url());
+        } elseif (!is_wp_error($result) && isset($result['STATUS']) && 'TXN_FAILURE' === $result['STATUS']) {
+            wc_add_notice(__('Your payment was not successful. Please retry payment.'), 'error');
+            wp_safe_redirect($order->get_checkout_payment_url());
         } else {
-            $message = __(PaytmConstants::ERROR_ORDER_MESSAGE);
-            if (!empty($responseDescription)) {
-                $message .= sprintf(__(PaytmConstants::REASON, 'paytm-payments'), $responseDescription);
-            }
-            $message .= '<br/><span class="msg-by-paytm">By: Paytm ' . esc_html($through) . '</span>';
-            $this->setStatusMessage($order, $message, 'failed');
+            wc_add_notice(__('Your payment is being verified. Please do not pay again while confirmation is pending.'), 'notice');
+            wp_safe_redirect($order->get_checkout_order_received_url());
         }
-
-        $this->finish_paytm_response($order, $is_webhook, ('success' === $this->msg['class']));
-    }
-
-    /**
-     * Finish callback/webhook response.
-     *
-     * @param WC_Order|null $order      Order.
-     * @param bool          $is_webhook Webhook flag.
-     * @param bool          $success    Whether payment succeeded.
-     */
-    private function finish_paytm_response($order, $is_webhook, $success = false)
-    {
-        if (!empty($this->msg['message'])) {
-            $this->setMessages($this->msg['message'], $this->msg['class']);
-        }
-
-        if ($is_webhook) {
-            echo 'Webhook Received';
-            exit;
-        }
-
-        if ($success && empty($this->msg['class'])) {
-            $this->msg['class'] = 'success';
-        }
-
-        $redirect_url = $this->redirectUrl($order);
-        wp_safe_redirect($redirect_url);
         exit;
     }
 
