@@ -422,7 +422,7 @@ class WC_Paytm extends WC_Payment_Gateway
         }
 
         $order_id = PaytmHelper::getPaytmOrderId($order_id);
-        PaytmReconciliation::registerAttempt($order, $order_id);
+        PaytmReconciliation::rememberAttempt($order, $order_id);
 
         $getOrderInfo = $this->getOrderInfo($order);
 
@@ -555,7 +555,7 @@ class WC_Paytm extends WC_Payment_Gateway
             exit('Paytm is not configured.');
         }
 
-        $payload = wp_unslash($_POST);
+        $payload       = wp_unslash($_POST);
         $post_checksum = !empty($payload['CHECKSUMHASH']) ? sanitize_text_field($payload['CHECKSUMHASH']) : '';
         unset($payload['CHECKSUMHASH']);
 
@@ -564,7 +564,6 @@ class WC_Paytm extends WC_Payment_Gateway
             exit('Missing checksum.');
         }
 
-        $order = null;
         $isValidChecksum = false;
         try {
             $isValidChecksum = PaytmChecksum::verifySignature($payload, $merchant_key, $post_checksum);
@@ -582,27 +581,54 @@ class WC_Paytm extends WC_Payment_Gateway
         $order          = $order_id ? wc_get_order($order_id) : false;
 
         if (!$order) {
+            if ($is_webhook) {
+                // The order no longer exists; retrying the webhook cannot help.
+                status_header(200);
+                exit('Webhook ignored: invalid order.');
+            }
             status_header(404);
             exit('Invalid order.');
         }
 
         // Only allow Paytm gateway orders.
         if ($order->get_payment_method() !== PaytmConstants::ID && $order->get_payment_method() !== 'paytm') {
+            if ($is_webhook) {
+                status_header(200);
+                exit('Webhook ignored: invalid payment method.');
+            }
             status_header(400);
             exit('Invalid payment method.');
         }
 
-        if (!empty($payload['MID']) && $payload['MID'] !== $merchant_id) {
+        if (!empty($payload['MID']) && trim((string) $payload['MID']) !== $merchant_id) {
+            if ($is_webhook) {
+                status_header(200);
+                exit('Webhook ignored: invalid merchant.');
+            }
             status_header(400);
             exit('Invalid Paytm merchant.');
         }
 
-        PaytmReconciliation::registerAttempt($order, $paytm_order_id);
-        $result = PaytmReconciliation::reconcile($order_id, $paytm_order_id);
+        PaytmReconciliation::rememberAttempt($order, $paytm_order_id);
+
+        // Always verify against Paytm's server-to-server status API. The POST
+        // body only identifies the attempt; it is never proof of payment.
+        // The customer redirect may race the webhook, so let it wait for that
+        // verification to finish instead of showing a spurious failure.
+        $result = PaytmReconciliation::reconcile($order_id, $paytm_order_id, $is_webhook ? 0 : 10);
+
+        // Permanent failures should not make Paytm retry the webhook forever.
+        if (is_wp_error($result) && PaytmReconciliation::isPermanent($result)) {
+            wc_get_logger()->warning(
+                sprintf('Paytm order %d: %s', $order_id, $result->get_error_message()),
+                array('source' => 'paytm-reconciliation')
+            );
+        }
 
         if ($is_webhook) {
-            status_header(is_wp_error($result) ? 503 : 200);
-            exit(is_wp_error($result) ? 'Payment verification requires retry' : 'Webhook Received');
+            $should_retry = is_wp_error($result) && !PaytmReconciliation::isPermanent($result);
+            status_header($should_retry ? 503 : 200);
+            exit($should_retry ? 'Payment verification requires retry' : 'Webhook Received');
         }
 
         $order = wc_get_order($order_id);
@@ -616,82 +642,20 @@ class WC_Paytm extends WC_Payment_Gateway
                 $woocommerce->cart->empty_cart();
             }
             wp_safe_redirect($order->get_checkout_order_received_url());
+        } elseif (is_wp_error($result) && PaytmReconciliation::isPermanent($result)) {
+            wc_add_notice(__('We could not verify this payment. Please contact us with your order number before paying again.'), 'error');
+            wp_safe_redirect($order->get_view_order_url());
+        } elseif ($order->has_status(array('cancelled', 'refunded'))) {
+            wc_add_notice(__('This order is no longer awaiting payment. Please contact us if you believe a payment was taken.'), 'notice');
+            wp_safe_redirect($order->get_view_order_url());
         } elseif (!is_wp_error($result) && isset($result['STATUS']) && 'TXN_FAILURE' === $result['STATUS']) {
             wc_add_notice(__('Your payment was not successful. Please retry payment.'), 'error');
             wp_safe_redirect($order->get_checkout_payment_url());
         } else {
-            wc_add_notice(__('Your payment is being verified. Please do not pay again while confirmation is pending.'), 'notice');
+            wc_add_notice(__('We could not confirm your payment yet. If money was deducted, please do not pay again and contact us with your order number so we can verify it.'), 'notice');
             wp_safe_redirect($order->get_checkout_order_received_url());
         }
         exit;
-    }
-
-    /**
-     * Show template while response
-     */
-    private function setStatusMessage($order, $msg = '', $status = 'failed')
-    {
-        $this->msg['class']   = 'error';
-        $this->msg['message'] = $msg;
-
-        if (!$order instanceof WC_Order) {
-            return;
-        }
-
-        // Never downgrade a paid order from callback/webhook (CVE-2026-81740).
-        if ($order->has_status(array('processing', 'completed'))) {
-            $order->add_order_note('Ignored Paytm status update (order already paid): ' . wp_strip_all_tags($msg));
-            return;
-        }
-
-        $order->update_status($status, wp_strip_all_tags($msg));
-    }
-
-    /* private function setMessages(){
-		global $woocommerce;
-		if ( function_exists( 'wc_add_notice' ) ) {
-			wc_add_notice( $msg['message'], $msg['class'] );
-		} else {
-			if( 'success' == $msg['class'] ) {
-				$woocommerce->add_message( $msg['message']);
-			}else{
-				$woocommerce->add_error( $msg['message'] );
-
-			}
-			$woocommerce->set_messages();
-		}	
-	} */
-
-    private function setMessages($message='',$class='')
-    {
-            global $woocommerce;
-        if (function_exists('wc_add_notice') ) {
-            wc_add_notice($message, $class);
-        } else {
-            if ('success' == $class ) {
-                $woocommerce->add_message($message);
-            } else {
-                $woocommerce->add_error($message);
-            }
-            $woocommerce->set_messages();
-        }
-    }
-
-    private function redirectUrl($order)
-    {
-        global $woocommerce;
-        // Redirection after paytm payments response.
-        if (!empty($order)) {
-            if ('success' == $this->msg['class']) {
-                $redirect_url = $order->get_checkout_order_received_url();
-            } else {
-                //$redirect_url = wc_get_checkout_url();
-                $redirect_url = $order->get_view_order_url();
-            }
-        } else {
-            $redirect_url = $woocommerce->cart->get_checkout_url();
-        }
-        return $redirect_url;
     }
 
 

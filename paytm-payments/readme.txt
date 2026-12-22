@@ -101,7 +101,8 @@ In case of any issues with integration, please [get in touch](https://www.paytmp
 
 = 2.9.1.1 =
 
-* Added server-side payment reconciliation with delayed retries for payments confirmed after the initial callback.
+* Added server-side payment reconciliation driven by Paytm's callback/webhook, without recurring polling jobs.
+* Let the customer redirect wait for a concurrent verification instead of reporting a failure.
 * Prevented automatic cancellation while a Paytm payment is still being verified.
 * Updated Fetch Status to reconcile and capture successful payments.
 

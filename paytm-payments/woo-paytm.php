@@ -194,6 +194,21 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
         : 'shop_order';
         $results = getPaytmOrderData($post_id);
 
+        // An attempt recorded at checkout but never confirmed has no saved row
+        // yet; still expose Fetch Status so an admin can verify it on demand.
+        if (empty($results)) {
+            $order = wc_get_order($post_id);
+            if ($order instanceof WC_Order && PaytmConstants::ID === $order->get_payment_method()) {
+                $attempts = PaytmReconciliation::attempts($order, 1);
+                if (!empty($attempts)) {
+                    $results = array(
+                        'paytm_order_id' => $attempts[0],
+                        'paytm_response' => '',
+                    );
+                }
+            }
+        }
+
         // paytm enabled and order is exists with paym_order_data
         if ($settings['enabled'] == 'yes' && !empty($results)) {
             add_meta_box('_paytm_response_table', __('Paytm Payments'), '_paytm_response_table', $screen, 'normal', 'default', array('results' => $results
@@ -213,28 +228,30 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
         echo esc_html(PaytmConstants::FETCH_BUTTON);
         echo '</button></div>';
 
-        if (!empty($results['paytm_response'])) {
-            $paytm_data = json_decode($results['paytm_response'], true);
+        if (!empty($results['paytm_order_id'])) {
+            echo '<input type="hidden" id="paytm_order_id" name="paytm_order_id" value="' . esc_attr($results['paytm_order_id']) . '" />';
+            echo '<input type="hidden" id="paytm_woo_nonce" name="paytm_woo_nonce" value="' . esc_attr(wp_create_nonce('paytm_woo_nonce')) . '" />';
 
-            if (is_array($paytm_data) && !empty($paytm_data)) {
-                echo '<table class="paytm_payment_block" id="paytm_payment_table"><tbody>';
+            if (!empty($results['paytm_response'])) {
+                $paytm_data = json_decode($results['paytm_response'], true);
 
-                foreach ($paytm_data as $key => $value) {
-                    if ('request' === $key) {
-                        continue;
+                if (is_array($paytm_data) && !empty($paytm_data)) {
+                    echo '<table class="paytm_payment_block" id="paytm_payment_table"><tbody>';
+
+                    foreach ($paytm_data as $key => $value) {
+                        if ('request' === $key) {
+                            continue;
+                        }
+                        $display = is_scalar($value) ? (string) $value : wp_json_encode($value);
+
+                        echo '<tr>';
+                        echo '<td>' . esc_html((string) $key) . '</td>';
+                        echo '<td>' . esc_html($display) . '</td>';
+                        echo '</tr>';
                     }
-                    $display = is_scalar($value) ? (string) $value : wp_json_encode($value);
 
-                    echo '<tr>';
-                    echo '<td>' . esc_html((string) $key) . '</td>';
-                    echo '<td>' . esc_html($display) . '</td>';
-                    echo '</tr>';
+                    echo '</tbody></table>';
                 }
-
-                echo '</tbody></table>';
-                echo '<input type="hidden" id="paytm_order_id" name="paytm_order_id" value="' . esc_attr($results['paytm_order_id']) . '" />';
-                echo '<input type="hidden" id="order_data_id" name="order_data_id" value="' . esc_attr($results['id']) . '" />';
-                echo '<input type="hidden" id="paytm_woo_nonce" name="paytm_woo_nonce" value="' . esc_attr(wp_create_nonce('paytm_woo_nonce')) . '" />';
             }
         }
 
@@ -301,14 +318,13 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
         jQuery(document).ready(function($) {
             jQuery("#button-paytm-fetch-status").click(function(){
                 var paytm_order_id = jQuery("#paytm_order_id").val();
-                var order_data_id = jQuery("#order_data_id").val();
                 var paytm_woo_nonce = jQuery("#paytm_woo_nonce").val();
                 $('.paytm-img-loader').show();
 
                 jQuery.ajax({
                   type:"POST",
                   dataType: 'json',
-                  data:{action:"savetxnstatus", paytm_order_id:paytm_order_id, order_data_id:order_data_id,paytm_woo_nonce:paytm_woo_nonce},
+                  data:{action:"savetxnstatus", paytm_order_id:paytm_order_id, paytm_woo_nonce:paytm_woo_nonce},
                     url: "<?php echo esc_url(admin_url("admin-ajax.php"));?>",
                     success: function(data) {
                         $('.paytm-img-loader').hide();
@@ -350,25 +366,42 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
 
     function savetxnstatus()
     {
+        $nonce = isset($_POST['paytm_woo_nonce']) ? sanitize_text_field(wp_unslash($_POST['paytm_woo_nonce'])) : '';
+        if (!wp_verify_nonce($nonce, 'paytm_woo_nonce')) {
+            wp_die('You are not authorised!', '', array('response' => 403));
+        }
 
-        if (!wp_verify_nonce($_POST['paytm_woo_nonce'], 'paytm_woo_nonce')) die('You are not authorised!');
         if (!current_user_can('manage_woocommerce')) {
             wp_die('You are not authorised!', '', array('response' => 403));
         }
 
-        $attempt  = sanitize_text_field(wp_unslash($_POST['paytm_order_id'] ?? ''));
-        $order_id = absint(PaytmHelper::getOrderId($attempt));
-        $order    = wc_get_order($order_id);
-        if ($order && $order->get_payment_method() === PaytmConstants::ID && in_array($attempt, PaytmReconciliation::attempts($order), true)) {
-            PaytmReconciliation::registerAttempt($order, $attempt);
-            $result = PaytmReconciliation::reconcile($order_id, $attempt);
-        } else {
+        $attempt  = isset($_POST['paytm_order_id']) ? sanitize_text_field(wp_unslash($_POST['paytm_order_id'])) : '';
+        $order_id = $attempt ? absint(PaytmHelper::getOrderId($attempt)) : 0;
+        $order    = $order_id ? wc_get_order($order_id) : false;
+
+        if (!$order instanceof WC_Order
+            || PaytmConstants::ID !== $order->get_payment_method()
+            || !in_array($attempt, PaytmReconciliation::attempts($order), true)) {
             $result = new WP_Error('paytm_order', 'Unknown Paytm payment attempt.');
+        } else {
+            PaytmReconciliation::rememberAttempt($order, $attempt);
+            $result = PaytmReconciliation::reconcile($order_id, $attempt);
         }
 
-        $json = is_wp_error($result)
-            ? array('success' => false, 'response' => '', 'message' => $result->get_error_message())
-            : array('success' => true, 'response' => $result, 'message' => __('Payment status verified. Reload the order to see its current status.'));
+        if (is_wp_error($result)) {
+            $json = array(
+                'success'  => false,
+                'response' => '',
+                'message'  => $result->get_error_message(),
+            );
+        } else {
+            $json = array(
+                'success'  => true,
+                'response' => paytm_sanitize_response_data($result),
+                'message'  => __('Payment status verified. Reload the order to see its current status.'),
+            );
+        }
+
         echo wp_json_encode($json);
         die;
     }
