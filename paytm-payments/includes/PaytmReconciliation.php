@@ -311,12 +311,13 @@ class PaytmReconciliation
             return new WP_Error('paytm_identity', 'Paytm did not return a transaction id.');
         }
 
-        // Never act on a second success once the order is already paid with a
-        // different transaction, and never downgrade a paid order.
-        if ($order->is_paid() || $order->get_date_paid()) {
-            if ((string) $order->get_transaction_id() === (string) $data['TXNID']) {
-                return $data;
-            }
+        $already_paid         = $order->is_paid() || $order->get_date_paid();
+        $existing_transaction = (string) $order->get_transaction_id();
+
+        // A paid order with a different known transaction is a duplicate. An
+        // empty transaction ID can occur after a manual status update, so it
+        // is safe to attach the verified Paytm ID after amount validation.
+        if ($already_paid && '' !== $existing_transaction && $existing_transaction !== (string) $data['TXNID']) {
             return new WP_Error('paytm_duplicate', 'Another successful payment exists for this order. Review for duplicate payment.');
         }
 
@@ -344,6 +345,15 @@ class PaytmReconciliation
         // production amount/currency validator can read the verified values.
         if (!self::saveResponse($order->get_id(), $attempt, $data, true)) {
             return new WP_Error('paytm_response', 'Could not save the verified Paytm response. Please retry.');
+        }
+
+        if ($already_paid) {
+            if ('' === $existing_transaction) {
+                $order->set_transaction_id($data['TXNID']);
+                $order->save();
+                $order->add_order_note('Paytm transaction ID attached to an already-paid order: ' . $data['TXNID']);
+            }
+            return $data;
         }
 
         if ($order->has_status('cancelled')) {

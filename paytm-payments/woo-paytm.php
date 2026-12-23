@@ -3,7 +3,7 @@
  * Plugin Name: Paytm WooCommerce Payment Gateway
  * Plugin URI: https://github.com/Paytm/
  * Description: This plugin allow you to accept payments using Paytm. This plugin will add a Paytm Payment option on WooCommerce checkout page, when user choses Paytm as Payment Method, he will redirected to Paytm website to complete his transaction and on completion his payment, paytm will send that user back to your website along with transactions details. This plugin uses server-to-server verification to add additional security layer for validating transactions. Admin can also see payment status for orders by navigating to WooCommerce > Orders from menu in admin.
- * Version: 2.9.1
+ * Version: 2.9.1.3
  * Author: Paytm
  * Author URI: https://www.paytmpayments.com/payment-gateway
  * Tags: Paytm, Paytm Payments, PayWithPaytm, Paytm WooCommerce, Paytm Plugin, Paytm Payment Gateway
@@ -194,9 +194,9 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
         : 'shop_order';
         $results = getPaytmOrderData($post_id);
 
-        // An attempt recorded at checkout but not yet confirmed has no saved
-        // row; still expose Fetch Status so an admin can verify it on demand.
-        if (empty($results)) {
+        // A saved row may still lack the Paytm order id; use the recorded
+        // checkout attempt so an admin can verify it on demand.
+        if (empty($results['paytm_order_id'])) {
             $order = wc_get_order($post_id);
             if ($order instanceof WC_Order && PaytmConstants::ID === $order->get_payment_method()) {
                 $attempts = PaytmReconciliation::attempts($order, 1);
@@ -228,6 +228,11 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
         echo esc_html(PaytmConstants::FETCH_BUTTON);
         echo '</button></div>';
 
+        if (!empty($results['paytm_order_id'])) {
+            echo '<input type="hidden" id="paytm_order_id" name="paytm_order_id" value="' . esc_attr($results['paytm_order_id']) . '" />';
+            echo '<input type="hidden" id="paytm_woo_nonce" name="paytm_woo_nonce" value="' . esc_attr(wp_create_nonce('paytm_woo_nonce')) . '" />';
+        }
+
         if (!empty($results['paytm_response'])) {
             $paytm_data = json_decode($results['paytm_response'], true);
 
@@ -247,10 +252,9 @@ if (PaytmConstants::SAVE_PAYTM_RESPONSE) {
                 }
 
                 echo '</tbody></table>';
-                echo '<input type="hidden" id="paytm_order_id" name="paytm_order_id" value="' . esc_attr($results['paytm_order_id']) . '" />';
-                echo '<input type="hidden" id="order_data_id" name="order_data_id" value="' . esc_attr($results['id']) . '" />';
-                echo '<input type="hidden" id="paytm_woo_nonce" name="paytm_woo_nonce" value="' . esc_attr(wp_create_nonce('paytm_woo_nonce')) . '" />';
             }
+        } elseif (!empty($results['paytm_order_id'])) {
+            echo '<table class="paytm_payment_block" id="paytm_payment_table"><tbody></tbody></table>';
         }
 
         echo '</div>';
