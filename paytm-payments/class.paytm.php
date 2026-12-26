@@ -27,7 +27,7 @@ class WC_Paytm extends WC_Payment_Gateway
             $this->icon= esc_url("https://staticpg.paytmpayments.com/pg_plugins_logo/paytm_logo_paymodes.svg");
         }
         $this->has_fields= false;
-        $this->supports = array( 'products' );
+        $this->supports = array( 'products', 'refunds' );
 
         $this->init_form_fields();
         $this->init_settings();
@@ -531,6 +531,126 @@ class WC_Paytm extends WC_Payment_Gateway
                 )
             );
         }
+    }
+
+    /**
+     * Process a full or partial refund from the WooCommerce order screen.
+     *
+     * Paytm accepts the refund request asynchronously. A successful response
+     * here means Paytm accepted the request for processing; the refund status
+     * and reference are retained on the order for audit/reconciliation.
+     */
+    public function process_refund($order_id, $amount = null, $reason = '')
+    {
+        $order = wc_get_order($order_id);
+        if (!$order instanceof WC_Order || PaytmConstants::ID !== $order->get_payment_method()) {
+            return new WP_Error('paytm_refund_order', __('Refund failed: invalid Paytm order.', 'woocommerce'));
+        }
+
+        $amount = (float) $amount;
+        $remaining = (float) $order->get_total() - (float) $order->get_total_refunded();
+        if ($amount <= 0 || $amount > ($remaining + 0.0001)) {
+            return new WP_Error('paytm_refund_amount', __('Refund failed: the refund amount is invalid or exceeds the remaining refundable amount.', 'woocommerce'));
+        }
+
+        $settings     = get_option('woocommerce_paytm_settings', array());
+        $merchant_id  = isset($settings['merchant_id']) ? trim((string) $settings['merchant_id']) : '';
+        $merchant_key = isset($settings['merchant_key']) ? trim((string) $settings['merchant_key']) : '';
+        if ('' === $merchant_id || '' === $merchant_key) {
+            return new WP_Error('paytm_refund_config', __('Refund failed: Paytm is not configured.', 'woocommerce'));
+        }
+
+        $saved_data = function_exists('getPaytmOrderData') ? getPaytmOrderData($order_id) : array();
+        $saved_response = array();
+        if (is_array($saved_data) && !empty($saved_data['paytm_response'])) {
+            $decoded_response = json_decode(stripslashes($saved_data['paytm_response']), true);
+            if (is_array($decoded_response)) {
+                $saved_response = $decoded_response;
+            }
+        }
+
+        $attempts       = PaytmReconciliation::attempts($order, 5);
+        $paytm_order_id = !empty($saved_response['ORDERID'])
+            ? sanitize_text_field($saved_response['ORDERID'])
+            : (!empty($attempts[0]) ? sanitize_text_field($attempts[0]) : '');
+        $transaction_id = trim((string) $order->get_transaction_id());
+        if ('' === $transaction_id && !empty($saved_response['TXNID'])) {
+            $transaction_id = sanitize_text_field($saved_response['TXNID']);
+        }
+        if ('' === $transaction_id) {
+            return new WP_Error('paytm_refund_transaction', __('Refund failed: no Paytm transaction ID is attached to this order.', 'woocommerce'));
+        }
+        if ('' === $paytm_order_id) {
+            return new WP_Error('paytm_refund_order_id', __('Refund failed: no Paytm order ID was found for this order.', 'woocommerce'));
+        }
+
+        $paytm_mid = !empty($saved_response['MID'])
+            ? sanitize_text_field($saved_response['MID'])
+            : $merchant_id;
+
+        // Paytm rejects a repeated refId, so keep it unique for every WooCommerce refund request.
+        $ref_id = 'WCREFUND_' . absint($order_id) . '_' . time() . '_' . wp_rand(1000, 9999);
+        $body = array(
+            'mid'          => $paytm_mid,
+            'orderId'      => $paytm_order_id,
+            'refId'        => $ref_id,
+            'txnId'        => $transaction_id,
+            'txnType'      => 'REFUND',
+            'refundAmount' => number_format($amount, 2, '.', ''),
+        );
+        $request = array(
+            'body' => $body,
+            'head' => array(
+                'signature' => PaytmChecksum::generateSignature(
+                    wp_json_encode($body, JSON_UNESCAPED_SLASHES),
+                    $merchant_key
+                ),
+            ),
+        );
+
+        $response = wp_remote_post(
+            PaytmHelper::getPaytmURL('refund/api/v1/async/refund', isset($settings['environment']) ? $settings['environment'] : 0),
+            array(
+                'headers'   => array('Content-Type' => 'application/json'),
+                'body'      => wp_json_encode($request, JSON_UNESCAPED_SLASHES),
+                'timeout'   => PaytmConstants::TIMEOUT,
+                'sslverify' => true,
+            )
+        );
+        if (is_wp_error($response)) {
+            return new WP_Error('paytm_refund_request', $response->get_error_message());
+        }
+
+        $response_body = json_decode(wp_remote_retrieve_body($response), true);
+        if (!is_array($response_body)) {
+            return new WP_Error('paytm_refund_response', __('Refund failed: Paytm returned an invalid response.', 'woocommerce'));
+        }
+
+        $result_info = isset($response_body['body']['resultInfo']) && is_array($response_body['body']['resultInfo'])
+            ? $response_body['body']['resultInfo']
+            : array();
+        $status    = isset($result_info['resultStatus']) ? (string) $result_info['resultStatus'] : '';
+        $code      = isset($result_info['resultCode']) ? (string) $result_info['resultCode'] : '';
+        $message   = isset($result_info['resultMsg']) ? (string) $result_info['resultMsg'] : '';
+        $refund_id = isset($response_body['body']['refundId']) ? sanitize_text_field($response_body['body']['refundId']) : '';
+
+        $order->update_meta_data('_paytm_last_refund_ref_id', $ref_id);
+        $order->update_meta_data('_paytm_last_refund_response', wp_json_encode($response_body));
+        $order->save();
+
+        $accepted = ('10' === $code && 'TXN_SUCCESS' === $status)
+            || ('601' === $code && 'PENDING' === $status);
+        if (!$accepted) {
+            $error = $message ? $message : __('Paytm rejected the refund request.', 'woocommerce');
+            return new WP_Error('paytm_refund_rejected', $error);
+        }
+
+        $note = sprintf('Paytm refund request accepted (%s) for %s. Ref ID: %s', $status, number_format($amount, 2, '.', ''), $ref_id);
+        if ($refund_id) {
+            $note .= '. Paytm Refund ID: ' . $refund_id;
+        }
+        $order->add_order_note($note);
+        return true;
     }
 
     /**
